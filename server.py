@@ -1,76 +1,73 @@
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from typing import List
+from typing import List, Dict
+from contextlib import asynccontextmanager
 import uvicorn
-from main import load_or_refresh_cache, build_vocab_and_graph, smart_suggest, show_edges_for_token
 
-app = FastAPI(title="검색어 추천 API")
+from main import load_or_build_all, smart_suggest, is_token_completed, autocomplete_by_freq
 
-# CORS 설정
+
+# 전역
+TITLES = []
+COUNTER = None
+GRAPH = None
+VOCAB: List[str] = []
+NEIGH: Dict[str, List[Dict]] = {}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global TITLES, COUNTER, GRAPH, VOCAB, NEIGH
+    print("🔄 (lifespan) 로딩 시작…")
+    TITLES, COUNTER, GRAPH, NEIGH, VOCAB = load_or_build_all(topn=50)
+    print(f"✅ (lifespan) 로딩 완료! vocab={len(VOCAB)}, nodes={GRAPH.number_of_nodes()}, edges={GRAPH.number_of_edges()}")
+    yield
+    print("🛑 (lifespan) 종료")
+
+app = FastAPI(title="검색어 추천 API (Graph + AI Cache)", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["*"],  # 필요시 제한
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# 전역 변수로 데이터 유지
-TITLES = []
-COUNTER = None
-GRAPH = None
-VOCAB = []
-
-@app.on_event("startup")
-async def startup_event():
-    """서버 시작시 데이터 로드"""
-    global TITLES, COUNTER, GRAPH, VOCAB
-    print("🔄 데이터 로딩 중...")
-    TITLES = load_or_refresh_cache()
-    COUNTER, GRAPH = build_vocab_and_graph(TITLES)
-    VOCAB = list(COUNTER.keys())
-    print(f"✅ 데이터 로드 완료! 총 단어 수: {len(VOCAB)}")
+@app.get("/health")
+def health():
+    if COUNTER is None or GRAPH is None or not VOCAB:
+        raise HTTPException(status_code=503, detail="Model not ready")
+    return {
+        "ok": True,
+        "vocab_size": len(VOCAB),
+        "nodes": GRAPH.number_of_nodes(),
+        "edges": GRAPH.number_of_edges(),
+    }
 
 @app.get("/suggest/", response_model=List[str])
 async def get_suggestions(
-    query: str = Query(..., description="검색어 (예: '문구' 또는 '접이')")
+    query: str = Query(..., description="검색어 (예: '문구' 또는 '접이')"),
+    limit: int = Query(10, ge=1, le=50),
+    use_ai: bool = Query(True),
 ):
-    """검색어 자동완성 및 연관검색어 추천 API"""
-    return smart_suggest(query, VOCAB, COUNTER, GRAPH)
+    if COUNTER is None or GRAPH is None:
+        raise HTTPException(status_code=503, detail="Model not ready")
+    return smart_suggest(query, VOCAB, COUNTER, NEIGH, limit=limit, use_ai=use_ai)
 
 @app.get("/edges/{token}")
 async def get_token_edges(
     token: str,
-    top_n: int = Query(default=10, description="반환할 최대 엣지 수")
+    top_n: int = Query(10, ge=1, le=100),
 ):
-    """특정 단어의 엣지 정보를 반환하는 API"""
-    if token not in GRAPH:
-        return {"error": f"'{token}' 는 그래프에 존재하지 않습니다."}
-    
-    neighbors = GRAPH[token]
-    sorted_neighbors = sorted(
-        neighbors.items(), 
-        key=lambda x: x[1]["weight"],
-        reverse=True
-    )[:top_n]
-    
-    return {
-        "token": token,
-        "total_edges": len(neighbors),
-        "edges": [
-            {"word": word, "weight": data["weight"]} 
-            for word, data in sorted_neighbors
-        ]
-    }
+    if GRAPH is None:
+        raise HTTPException(status_code=503, detail="Model not ready")
+    lst = NEIGH.get(token, [])
+    return {"token": token, "total_edges": len(lst), "edges": lst[:top_n]}
 
-# 마지막에 정적 파일 서빙 설정
+# 정적 파일
 app.mount("/", StaticFiles(directory="static", html=True), name="static")
 
 if __name__ == "__main__":
-    uvicorn.run(
-        "server:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=True
-    )
+    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=True)
